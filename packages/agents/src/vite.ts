@@ -59,6 +59,37 @@ function removedSkillsImportPlugin(): Plugin {
   };
 }
 
+// V8 keeps a module's whole source as a two-byte string as soon as it contains
+// a single character above U+00FF, and on Workers that source string stays on
+// the isolate heap: one em dash in a comment doubles that module's share of
+// it. Wrangler gets ASCII output because esbuild escapes by default
+// (`charset: "ascii"`); Vite and Rolldown leave the characters in place, so
+// escape them in the Worker build. A `\uXXXX` escape is valid in strings,
+// template literals, identifiers and regexes alike, so the code keeps its
+// meaning.
+const NON_LATIN1 = /[\u0100-\uffff]/g;
+
+function escapeNonLatin1(code: string): string {
+  return code.replace(
+    NON_LATIN1,
+    (char) => `\\u${char.charCodeAt(0).toString(16).padStart(4, "0")}`
+  );
+}
+
+function asciiWorkerChunksPlugin(): Plugin {
+  return {
+    name: "agents-ascii-worker-chunks",
+    applyToEnvironment(environment) {
+      return environment.config.consumer !== "client";
+    },
+    generateBundle(_options, bundle) {
+      for (const file of Object.values(bundle)) {
+        if (file.type === "chunk") file.code = escapeNonLatin1(file.code);
+      }
+    }
+  };
+}
+
 export interface AgentsPluginOptions {
   /**
    * Replace `turndown` with a diagnostic stub so `just-bash` (workspace bash
@@ -74,15 +105,17 @@ export interface AgentsPluginOptions {
  * Vite plugin for Agents SDK projects.
  *
  * Handles TC39 decorator transforms (Oxc doesn't support them yet, oxc#9170) so
- * `@callable()` works at runtime, and stubs `turndown` to keep Workers
- * deploys clean. Will grow to cover other
- * Agents-specific build concerns as needed.
+ * `@callable()` works at runtime, stubs `turndown` to keep Workers
+ * deploys clean, and escapes characters above U+00FF in Worker chunks so V8
+ * doesn't hold the whole module source as a two-byte string. Will grow to cover
+ * other Agents-specific build concerns as needed.
  */
 export default function agents(options: AgentsPluginOptions = {}): Plugin[] {
   const { stubTurndown = true } = options;
   return [
     ...(stubTurndown ? [turndownStubPlugin()] : []),
     removedSkillsImportPlugin(),
+    asciiWorkerChunksPlugin(),
     babel({
       presets: [
         {
